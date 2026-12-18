@@ -1,7 +1,5 @@
-// MicGain Tweak.x  v1.0.0
-// 目的：让 USB 麦克风（Samson Q2U）的输入增益可以在「设置 → 麦克风增益」里调。
-// 机制：hook AVAudioSession 的 setActive:...，会话激活成功后调用 setInputGain:error:
-//       （前提 isInputGainSettable 为 YES）。结果写 com.jdev.micgain.diag 供设置页显示。
+// MicGain Tweak.x  v1.0.1
+// v1.0.1：不管 isInputGainSettable 直接尝试 setInputGain；setActive 后多次重试；按进程写 diag
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -38,6 +36,11 @@ static float MGGainPref(void) {
     return (float)d;
 }
 
+static NSString *MGProcName(void) {
+    NSString *n = [NSProcessInfo processInfo].processName;
+    return n.length ? n : @"?";
+}
+
 static void MGApply(NSString *why) {
     if (!MGBoolPref(@"enabled", YES)) return;
 
@@ -61,18 +64,34 @@ static void MGApply(NSString *why) {
     BOOL ok = NO;
     NSString *errDesc = @"n/a";
 
-    if (settable && [session respondsToSelector:selSetter]) {
+    // 不看 isInputGainSettable，直接试，把返回值与 NSError 都记下来
+    if ([session respondsToSelector:selSetter]) {
         NSError *err = nil;
         ok = ((BOOL (*)(id, SEL, float, NSError **))objc_msgSend)(session, selSetter, want, &err);
-        if (err) errDesc = err.localizedDescription ?: @"err";
+        errDesc = err ? (err.localizedDescription ?: @"err") : @"nil";
+    } else {
+        errDesc = @"no-selector";
     }
 
     float after = [session respondsToSelector:selGain]
         ? ((float (*)(id, SEL))objc_msgSend)(session, selGain) : -1.0f;
 
-    MGDiag(@"last_apply",
-           [NSString stringWithFormat:@"%@ settable=%d want=%.2f before=%.2f after=%.2f ok=%d err=%@",
-            why ?: @"", settable, want, before, after, ok, errDesc]);
+    NSString *line = [NSString stringWithFormat:@"%@ settable=%d want=%.2f before=%.2f after=%.2f ok=%d err=%@",
+                      why ?: @"", settable, want, before, after, ok, errDesc];
+    MGDiag(@"last_apply", line);
+    MGDiag([NSString stringWithFormat:@"apply_%@", MGProcName()], line);
+}
+
+static void MGApplyDelayed(NSString *why) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MGApply(why);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MGApply([why stringByAppendingString:@"+0.4s"]); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MGApply([why stringByAppendingString:@"+1.2s"]); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ MGApply([why stringByAppendingString:@"+2.5s"]); });
 }
 
 @interface AVAudioSession : NSObject
@@ -85,21 +104,13 @@ static void MGApply(NSString *why) {
 
 - (BOOL)setActive:(BOOL)active error:(NSError **)error {
     BOOL r = %orig;
-    if (r && active) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MGApply(@"setActive:error:");
-        });
-    }
+    if (r && active) MGApplyDelayed(@"setActive:error:");
     return r;
 }
 
 - (BOOL)setActive:(BOOL)active withOptions:(NSUInteger)options error:(NSError **)error {
     BOOL r = %orig;
-    if (r && active) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MGApply(@"setActive:withOptions:error:");
-        });
-    }
+    if (r && active) MGApplyDelayed(@"setActive:withOptions:error:");
     return r;
 }
 
@@ -107,9 +118,12 @@ static void MGApply(NSString *why) {
 %end
 
 %ctor {
-    if (objc_getClass("AVAudioSession")) {
-        MGDiag(@"ctor", [NSString stringWithFormat:@"%@ pid=%d",
-                         [NSProcessInfo processInfo].processName, getpid()]);
+    NSString *pname = MGProcName();
+    BOOL hasClass = (objc_getClass("AVAudioSession") != nil);
+    MGDiag([NSString stringWithFormat:@"ctor_%@", pname],
+           [NSString stringWithFormat:@"class=%d pid=%d", hasClass, getpid()]);
+    if (hasClass) {
+        MGDiag(@"ctor", [NSString stringWithFormat:@"%@ pid=%d", pname, getpid()]);
         %init(MGHook);
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
