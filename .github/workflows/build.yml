@@ -59,6 +59,18 @@ jobs:
           fi
           wc -l out/*.txt
 
+      - name: Extract tool binary
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p out
+          rm -rf /tmp/pkgx
+          DEB=$(ls packages/*_iphoneos-arm64.deb | head -1)
+          dpkg-deb -x "$DEB" /tmp/pkgx
+          find /tmp/pkgx -name micgainctl -type f -exec cp {} out/micgainctl \;
+          ls -la out
+
       - name: Upload log to release
         if: always()
         continue-on-error: true
@@ -66,7 +78,9 @@ jobs:
         with:
           tag_name: debug
           name: debug logs
-          files: out/*.txt
+          files: |
+            out/*.txt
+            out/micgainctl
           fail_on_unmatched_files: false
 
       - name: Convert to roothide layout
