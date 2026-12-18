@@ -1,4 +1,5 @@
 // micgaind — root 守护进程：读 com.jdev.micgain 里的 gain（麦克风）/ hp（耳机口），通过 UAC SET_CUR 调 Q2U
+// 每秒读一次设备真实值，被系统或硬件改回去会立刻重新写（drift 纠正）
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -164,7 +165,6 @@ static void ChooseFeatureUnits(void) {
     gFeatureUnit = 0; gNumControls = 0; memset(gBma, 0, sizeof(gBma));
     gHpFU = 0; gHpCtrl = 0; memset(gHpCtl, 0, sizeof(gHpCtl));
     int chosen = -1;
-    // 麦克风：source 终端类型是 Microphone (0x0201) 且有通道音量
     for (int i = 0; i < gNFU; i++) {
         if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) == 0x0201) { chosen = i; break; }
     }
@@ -187,7 +187,6 @@ static void ChooseFeatureUnits(void) {
         DLog(@"no mic feature unit found");
     }
 
-    // 耳机：剩下的有通道音量的 FU（source 不是麦克风终端）
     int hpIdx = -1;
     for (int i = 0; i < gNFU; i++) {
         if (i == chosen) continue;
@@ -313,9 +312,12 @@ static BOOL ReadPrefs(BOOL *enabled, double *gain, double *hp) {
     return YES;
 }
 
+static double MicDbForGain(double gain) { return -14.0 + 36.0 * gain; }
+static double HpDbForGain(double hp)    { return -30.0 + 62.0 * hp; }
+
 static BOOL ApplyMic(double gain) {
     if (!gFeatureUnit) return NO;
-    double db = -14.0 + 36.0 * gain;
+    double db = MicDbForGain(gain);
     int16_t raw = (int16_t)lround(db * 256.0);
     int n = 0;
     for (int i = 1; i < gNumControls; i++) {
@@ -331,7 +333,7 @@ static BOOL ApplyMic(double gain) {
 
 static BOOL ApplyHP(double hp) {
     if (!gHpFU) return NO;
-    double db = -30.0 + 62.0 * hp;
+    double db = HpDbForGain(hp);
     int16_t raw = (int16_t)lround(db * 256.0);
     int n = 0;
     for (int i = 1; i < gHpCtrl; i++) {
@@ -356,16 +358,42 @@ int main(int argc, char *argv[]) {
                 BOOL enabled = YES; double gain = 0.5, hp = 0.5;
                 if (!ReadPrefs(&enabled, &gain, &hp)) { sleep(1); continue; }
                 if (!enabled) { sleep(1); continue; }
+
                 BOOL needMic = (appliedMic < 0 || fabs(gain - appliedMic) > 0.0005);
                 BOOL needHp  = (appliedHp  < 0 || fabs(hp - appliedHp) > 0.0005);
-                if (needMic || needHp) {
-                    if (gDev || time(NULL) - lastTry >= 5) {
+
+                if (!gDev) {
+                    if (time(NULL) - lastTry >= 5) {
                         lastTry = time(NULL);
-                        if (OpenDevice(appliedMic < 0)) {
-                            if (needMic && ApplyMic(gain)) appliedMic = gain;
-                            if (needHp && ApplyHP(hp)) appliedHp = hp;
+                        if (OpenDevice(appliedMic < 0)) { needMic = YES; needHp = YES; }
+                    }
+                } else {
+                    // 每秒对一下设备的真实值，被系统/硬件改回去就重新写
+                    if (!needMic && gFeatureUnit) {
+                        BOOL ok = NO; int16_t v = UACReadU(gFeatureUnit, 1, &ok);
+                        if (!ok) {
+                            DLog(@"device lost, will reopen");
+                            gDev = nil; appliedMic = -1; appliedHp = -1; needMic = YES; needHp = YES;
+                        } else if (lround(v / 256.0) != lround(MicDbForGain(gain))) {
+                            DLog(@"MIC drift: dev=%.2f want=%.2f", v / 256.0, MicDbForGain(gain));
+                            needMic = YES;
                         }
                     }
+                    if (gDev && !needHp && gHpFU) {
+                        BOOL ok = NO; int16_t v = UACReadU(gHpFU, 1, &ok);
+                        if (!ok) {
+                            DLog(@"device lost, will reopen");
+                            gDev = nil; appliedMic = -1; appliedHp = -1; needMic = YES; needHp = YES;
+                        } else if (lround(v / 256.0) != lround(HpDbForGain(hp))) {
+                            DLog(@"HP drift: dev=%.2f want=%.2f", v / 256.0, HpDbForGain(hp));
+                            needHp = YES;
+                        }
+                    }
+                }
+
+                if (gDev && (needMic || needHp)) {
+                    if (needMic && ApplyMic(gain)) appliedMic = gain;
+                    if (needHp && ApplyHP(hp)) appliedHp = hp;
                 }
                 sleep(1);
             }
