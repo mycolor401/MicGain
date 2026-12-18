@@ -1,5 +1,6 @@
 // micgaind — root 守护进程：读 com.jdev.micgain 里的 gain（麦克风）/ hp（耳机口），通过 UAC SET_CUR 调 Q2U
-// 每秒读一次设备真实值，被系统或硬件改回去会立刻重新写（drift 纠正）
+// 每秒读一次设备的麦克风真实值，被系统或硬件改回去会立刻重新写（drift 纠正）；
+// 耳机口不强制回写（留给手机音量键/系统控制音量），只在设置里改 hp 时写一次。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -352,6 +353,7 @@ int main(int argc, char *argv[]) {
         signal(SIGPIPE, SIG_IGN);
         DLog(@"started uid=%d", getuid());
         double appliedMic = -1, appliedHp = -1;
+        double lastHpSeen = -999.0;
         time_t lastTry = 0;
         for (;;) {
             @autoreleasepool {
@@ -368,7 +370,7 @@ int main(int argc, char *argv[]) {
                         if (OpenDevice(appliedMic < 0)) { needMic = YES; needHp = YES; }
                     }
                 } else {
-                    // 每秒对一下设备的真实值，被系统/硬件改回去就重新写
+                    // 麦克风：每秒校验设备真实值，被系统/硬件改回去就重写
                     if (!needMic && gFeatureUnit) {
                         BOOL ok = NO; int16_t v = UACReadU(gFeatureUnit, 1, &ok);
                         if (!ok) {
@@ -379,14 +381,18 @@ int main(int argc, char *argv[]) {
                             needMic = YES;
                         }
                     }
-                    if (gDev && !needHp && gHpFU) {
+                    // 耳机口：只观测，不强制回写（留给手机音量键 / 系统去调）
+                    if (gDev && gHpFU) {
                         BOOL ok = NO; int16_t v = UACReadU(gHpFU, 1, &ok);
                         if (!ok) {
                             DLog(@"device lost, will reopen");
                             gDev = nil; appliedMic = -1; appliedHp = -1; needMic = YES; needHp = YES;
-                        } else if (lround(v / 256.0) != lround(HpDbForGain(hp))) {
-                            DLog(@"HP drift: dev=%.2f want=%.2f", v / 256.0, HpDbForGain(hp));
-                            needHp = YES;
+                        } else {
+                            double dv = v / 256.0;
+                            if (lround(dv) != lround(HpDbForGain(hp)) && fabs(dv - lastHpSeen) > 0.5) {
+                                DLog(@"HP 现值 %.2f dB（不是设置里的 %.2f，未强制回写）", dv, HpDbForGain(hp));
+                                lastHpSeen = dv;
+                            }
                         }
                     }
                 }
