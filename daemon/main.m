@@ -1,4 +1,4 @@
-// micgaind — root 守护进程：读 com.jdev.micgain 里的 gain，通过 USB Audio Class SET_CUR 直接调 Q2U 输入音量
+// micgaind — root 守护进程：读 com.jdev.micgain 里的 gain（麦克风）/ hp（耳机口），通过 UAC SET_CUR 调 Q2U
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -94,9 +94,12 @@ static uint32_t FindQ2UService(void) {
 // ---------- UAC ----------
 
 static uint8_t gACInterface = 0xFF;
-static uint8_t gFeatureUnit = 0;
+static uint8_t gFeatureUnit = 0;   // 麦克风 FU
 static int gNumControls = 0;
 static uint8_t gBma[16];
+static uint8_t gHpFU = 0;          // 耳机 FU
+static int gHpCtrl = 0;
+static uint8_t gHpCtl[16];
 static id gDev = nil;
 
 typedef id (*fn_init)(id, SEL, uint32_t, id, NSError * __autoreleasing *, id);
@@ -104,13 +107,13 @@ typedef BOOL (*fn_open)(id, SEL, uint64_t, NSError * __autoreleasing *);
 typedef const void *(*fn_cfg)(id, SEL);
 typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError * __autoreleasing *);
 
-static int16_t UACRead(uint8_t ch, BOOL *okp);
-
-// 解析出来的终端 / 单元
 static struct { uint8_t id; uint16_t type; } gTerm[16];
 static int gNTerm = 0;
 static struct { uint8_t id; uint8_t src; int n; uint8_t ctl[16]; } gFU[8];
 static int gNFU = 0;
+
+static int16_t UACReadU(uint8_t unit, uint8_t ch, BOOL *okp);
+static BOOL UACWriteU(uint8_t unit, uint8_t ch, int16_t raw);
 
 static uint16_t TermType(uint8_t id) {
     for (int i = 0; i < gNTerm; i++) if (gTerm[i].id == id) return gTerm[i].type;
@@ -128,13 +131,11 @@ static void ParseConfig(const uint8_t *p) {
         if (type == 4 && len >= 9) {
             if (p[off + 5] == 1 && p[off + 6] == 1) gACInterface = p[off + 2];
         } else if (type == 0x24 && len >= 6 && p[off + 2] == 0x02) {
-            // INPUT_TERMINAL
             uint8_t tid = p[off + 3];
             uint16_t ttype = (uint16_t)(p[off + 4] | (p[off + 5] << 8));
             if (gNTerm < 16) { gTerm[gNTerm].id = tid; gTerm[gNTerm].type = ttype; gNTerm++; }
             DLog(@"IT id=%u type=0x%04x", tid, ttype);
         } else if (type == 0x24 && len >= 7 && p[off + 2] == 0x06) {
-            // FEATURE_UNIT
             uint8_t uid = p[off + 3];
             uint8_t src = p[off + 4];
             uint8_t bCS = p[off + 5];
@@ -159,35 +160,52 @@ static void ParseConfig(const uint8_t *p) {
     }
 }
 
-static void ChooseMicFeatureUnit(void) {
-    gFeatureUnit = 0;
-    gNumControls = 0;
-    memset(gBma, 0, sizeof(gBma));
+static void ChooseFeatureUnits(void) {
+    gFeatureUnit = 0; gNumControls = 0; memset(gBma, 0, sizeof(gBma));
+    gHpFU = 0; gHpCtrl = 0; memset(gHpCtl, 0, sizeof(gHpCtl));
     int chosen = -1;
-    // 1) source 终端类型是 Microphone (0x0201) 且有通道音量
+    // 麦克风：source 终端类型是 Microphone (0x0201) 且有通道音量
     for (int i = 0; i < gNFU; i++) {
         if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) == 0x0201) { chosen = i; break; }
     }
-    // 2) 退而求其次：任意有通道音量且 source 不是 speaker 的
     if (chosen < 0) {
         for (int i = 0; i < gNFU; i++) {
             if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) != 0x0301) { chosen = i; break; }
         }
     }
-    // 3) 最后：任意有通道音量的
     if (chosen < 0) {
         for (int i = 0; i < gNFU; i++) {
             if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2)) { chosen = i; break; }
         }
     }
-    if (chosen < 0) {
-        DLog(@"no volume feature unit found (nFU=%d nTerm=%d)", gNFU, gNTerm);
-        return;
+    if (chosen >= 0) {
+        gFeatureUnit = gFU[chosen].id;
+        gNumControls = gFU[chosen].n;
+        for (int i = 0; i < gNumControls; i++) gBma[i] = gFU[chosen].ctl[i];
+        DLog(@"chosen MIC FU id=%u src=%u controls=%d", gFeatureUnit, gFU[chosen].src, gNumControls);
+    } else {
+        DLog(@"no mic feature unit found");
     }
-    gFeatureUnit = gFU[chosen].id;
-    gNumControls = gFU[chosen].n;
-    for (int i = 0; i < gNumControls; i++) gBma[i] = gFU[chosen].ctl[i];
-    DLog(@"chosen FU id=%u src=%u controls=%d", gFeatureUnit, gFU[chosen].src, gNumControls);
+
+    // 耳机：剩下的有通道音量的 FU（source 不是麦克风终端）
+    int hpIdx = -1;
+    for (int i = 0; i < gNFU; i++) {
+        if (i == chosen) continue;
+        if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) != 0x0201) { hpIdx = i; break; }
+    }
+    if (hpIdx < 0) {
+        for (int i = 0; i < gNFU; i++) {
+            if (i != chosen && gFU[i].n > 1 && (gFU[i].ctl[1] & 2)) { hpIdx = i; break; }
+        }
+    }
+    if (hpIdx >= 0) {
+        gHpFU = gFU[hpIdx].id;
+        gHpCtrl = gFU[hpIdx].n;
+        for (int i = 0; i < gHpCtrl; i++) gHpCtl[i] = gFU[hpIdx].ctl[i];
+        DLog(@"chosen HP FU id=%u src=%u controls=%d", gHpFU, gFU[hpIdx].src, gHpCtrl);
+    } else {
+        DLog(@"no headphone feature unit found");
+    }
 }
 
 static BOOL OpenDevice(BOOL verbose) {
@@ -205,38 +223,34 @@ static BOOL OpenDevice(BOOL verbose) {
     gDev = initFn([cls alloc],
                   sel_registerName("initWithIOService:queue:error:interestHandler:"),
                   serv, q, &err, nil);
-    if (!gDev) {
-        if (verbose) DLog(@"initWithIOService failed: %@", err.localizedDescription);
-        return NO;
-    }
+    if (!gDev) { if (verbose) DLog(@"initWithIOService failed: %@", err.localizedDescription); return NO; }
     err = nil;
     fn_open openFn = (fn_open)(void *)objc_msgSend;
     BOOL ok = openFn(gDev, sel_registerName("openWithOptions:error:"), 0, &err);
-    if (!ok) {
-        if (verbose) DLog(@"openWithOptions failed: %@", err.localizedDescription);
-        gDev = nil;
-        return NO;
-    }
+    if (!ok) { if (verbose) DLog(@"openWithOptions failed: %@", err.localizedDescription); gDev = nil; return NO; }
     fn_cfg cfgFn = (fn_cfg)(void *)objc_msgSend;
     const uint8_t *cfg = (const uint8_t *)cfgFn(gDev, sel_registerName("configurationDescriptor"));
     gACInterface = 0xFF; gNTerm = 0; gNFU = 0;
     ParseConfig(cfg);
-    ChooseMicFeatureUnit();
+    ChooseFeatureUnits();
     if (verbose) {
-        DLog(@"opened Q2U AC iface=%u FU=%u controls=%d", gACInterface, gFeatureUnit, gNumControls);
-        for (int i = 0; i < gNumControls; i++) {
-            BOOL ok2 = NO;
-            int16_t v = UACRead((uint8_t)i, &ok2);
-            DLog(@"   GET_CUR ch=%d ok=%d raw=%d dB=%.2f", i, ok2, v, v / 256.0);
+        DLog(@"opened Q2U AC iface=%u MIC=%u HP=%u", gACInterface, gFeatureUnit, gHpFU);
+        for (int i = 1; i < gNumControls; i++) {
+            BOOL ok2 = NO; int16_t v = UACReadU(gFeatureUnit, (uint8_t)i, &ok2);
+            DLog(@"   MIC GET_CUR ch=%d ok=%d %.2f dB", i, ok2, v / 256.0);
+        }
+        for (int i = 1; i < gHpCtrl; i++) {
+            BOOL ok2 = NO; int16_t v = UACReadU(gHpFU, (uint8_t)i, &ok2);
+            DLog(@"   HP  GET_CUR ch=%d ok=%d %.2f dB", i, ok2, v / 256.0);
         }
     }
     return YES;
 }
 
-static BOOL UACWrite(uint8_t ch, int16_t raw) {
-    if (!gDev) return NO;
+static BOOL UACWriteU(uint8_t unit, uint8_t ch, int16_t raw) {
+    if (!gDev || !unit) return NO;
     MGUsbReq r = { 0x21, 0x01, (uint16_t)((0x02 << 8) | ch),
-                   (uint16_t)((gFeatureUnit << 8) | gACInterface), 2 };
+                   (uint16_t)((unit << 8) | gACInterface), 2 };
     NSMutableData *data = [NSMutableData dataWithLength:2];
     uint8_t *b = data.mutableBytes;
     b[0] = (uint8_t)(raw & 0xFF);
@@ -248,9 +262,9 @@ static BOOL UACWrite(uint8_t ch, int16_t raw) {
                   r, data, &xfer, &err);
 }
 
-static int16_t UACRead(uint8_t ch, BOOL *okp) {
+static int16_t UACReadU(uint8_t unit, uint8_t ch, BOOL *okp) {
     MGUsbReq r = { 0xA1, 0x81, (uint16_t)((0x02 << 8) | ch),
-                   (uint16_t)((gFeatureUnit << 8) | gACInterface), 2 };
+                   (uint16_t)((unit << 8) | gACInterface), 2 };
     NSMutableData *data = [NSMutableData dataWithLength:2];
     uint64_t xfer = 0;
     NSError *err = nil;
@@ -281,7 +295,7 @@ static NSString *FindPrefsPath(void) {
     return nil;
 }
 
-static BOOL ReadPrefs(BOOL *enabled, double *gain) {
+static BOOL ReadPrefs(BOOL *enabled, double *gain, double *hp) {
     NSString *p = FindPrefsPath();
     if (!p) return NO;
     NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:p];
@@ -292,37 +306,64 @@ static BOOL ReadPrefs(BOOL *enabled, double *gain) {
     *gain = [g respondsToSelector:@selector(doubleValue)] ? [g doubleValue] : 0.5;
     if (*gain < 0) *gain = 0;
     if (*gain > 1) *gain = 1;
+    id h = d[@"hp"];
+    *hp = [h respondsToSelector:@selector(doubleValue)] ? [h doubleValue] : 0.5;
+    if (*hp < 0) *hp = 0;
+    if (*hp > 1) *hp = 1;
     return YES;
+}
+
+static BOOL ApplyMic(double gain) {
+    if (!gFeatureUnit) return NO;
+    double db = -14.0 + 36.0 * gain;
+    int16_t raw = (int16_t)lround(db * 256.0);
+    int n = 0;
+    for (int i = 1; i < gNumControls; i++) {
+        if (!(gBma[i] & 2)) continue;
+        BOOL w = UACWriteU(gFeatureUnit, (uint8_t)i, raw);
+        BOOL ok2 = NO; int16_t back = UACReadU(gFeatureUnit, (uint8_t)i, &ok2);
+        DLog(@"   MIC ch=%d write=%d read=%.2f dB", i, w, back / 256.0);
+        if (w) n++;
+    }
+    DLog(@"apply MIC gain=%.2f db=%.1f raw=%d wrote=%d", gain, db, raw, n);
+    return n > 0;
+}
+
+static BOOL ApplyHP(double hp) {
+    if (!gHpFU) return NO;
+    double db = -30.0 + 62.0 * hp;
+    int16_t raw = (int16_t)lround(db * 256.0);
+    int n = 0;
+    for (int i = 1; i < gHpCtrl; i++) {
+        if (!(gHpCtl[i] & 2)) continue;
+        BOOL w = UACWriteU(gHpFU, (uint8_t)i, raw);
+        BOOL ok2 = NO; int16_t back = UACReadU(gHpFU, (uint8_t)i, &ok2);
+        DLog(@"   HP  ch=%d write=%d read=%.2f dB", i, w, back / 256.0);
+        if (w) n++;
+    }
+    DLog(@"apply HP hp=%.2f db=%.1f raw=%d wrote=%d", hp, db, raw, n);
+    return n > 0;
 }
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         signal(SIGPIPE, SIG_IGN);
         DLog(@"started uid=%d", getuid());
-        double applied = -1;
+        double appliedMic = -1, appliedHp = -1;
         time_t lastTry = 0;
         for (;;) {
             @autoreleasepool {
-                BOOL enabled = YES; double gain = 0.5;
-                if (!ReadPrefs(&enabled, &gain)) { sleep(1); continue; }
+                BOOL enabled = YES; double gain = 0.5, hp = 0.5;
+                if (!ReadPrefs(&enabled, &gain, &hp)) { sleep(1); continue; }
                 if (!enabled) { sleep(1); continue; }
-                if (applied < 0 || fabs(gain - applied) > 0.0005) {
+                BOOL needMic = (appliedMic < 0 || fabs(gain - appliedMic) > 0.0005);
+                BOOL needHp  = (appliedHp  < 0 || fabs(hp - appliedHp) > 0.0005);
+                if (needMic || needHp) {
                     if (gDev || time(NULL) - lastTry >= 5) {
                         lastTry = time(NULL);
-                        if (OpenDevice(applied < 0)) {
-                            double db = -14.0 + 36.0 * gain;
-                            int16_t raw = (int16_t)lround(db * 256.0);
-                            int n = 0;
-                            for (int i = 0; i < gNumControls; i++) {
-                                if (!(gBma[i] & 2)) continue;
-                                BOOL w = UACWrite((uint8_t)i, raw);
-                                BOOL ok2 = NO;
-                                int16_t back = UACRead((uint8_t)i, &ok2);
-                                DLog(@"   ch=%d write=%d read.ok=%d read=%.2f dB", i, w, ok2, back / 256.0);
-                                if (w) n++;
-                            }
-                            DLog(@"apply gain=%.2f db=%.1f raw=%d wrote=%d", gain, db, raw, n);
-                            if (n > 0) applied = gain;
+                        if (OpenDevice(appliedMic < 0)) {
+                            if (needMic && ApplyMic(gain)) appliedMic = gain;
+                            if (needHp && ApplyHP(hp)) appliedHp = hp;
                         }
                     }
                 }
