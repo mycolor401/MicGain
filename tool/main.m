@@ -1,9 +1,8 @@
 // micgainctl —— 查/设置 USB 麦克风（Samson Q2U）的输入音量
 // 用法：
-//   micgainctl probe       探测 IOUSBHost 框架：类/方法、IOServiceOpen 返回码
-//   micgainctl list        CoreAudio HAL 设备
+//   micgainctl probe       探测 IOUSBHost 框架 + 读 UAC 描述符 + GET_CUR
 //   micgainctl uacget      用 UAC GET_CUR 读 Q2U 输入音量
-//   micgainctl uacset <0-100>  用 UAC SET_CUR 设 Q2U 输入音量（-14dB..+22dB 映射百分比）
+//   micgainctl uacset <0-100>  用 UAC SET_CUR 设 Q2U 输入音量
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -12,7 +11,6 @@
 #import <mach/mach.h>
 #import <dispatch/dispatch.h>
 
-typedef uint32_t io_obj_t;
 typedef CFMutableDictionaryRef (*fn_IOServiceMatching)(const char *);
 typedef uint32_t (*fn_IOServiceGetMatchingServices)(uint32_t, CFDictionaryRef, uint32_t *);
 typedef uint32_t (*fn_IOIteratorNext)(uint32_t);
@@ -94,7 +92,7 @@ static void MGParseConfig(const uint8_t *p) {
                        gFeatureUnit, p[off + 4], gNumControls);
                 for (int i = 0; i < gNumControls; i++) {
                     printf("     bmaControls[%d]=0x%02x (mute=%d vol=%d)\n",
-                           i, gBma[i], (gBma[i] & 1) ? 1 : 0, (gBma[i] & 2) ? 2 : 0);
+                           i, gBma[i], (gBma[i] & 1) ? 1 : 0, (gBma[i] & 2) ? 1 : 0);
                 }
             } else {
                 printf("  CS_INTERFACE subtype=0x%02x len=%u\n", st, len);
@@ -106,14 +104,12 @@ static void MGParseConfig(const uint8_t *p) {
     }
 }
 
-static id gDev = NULL;
-static NSError *gErr = nil;
+static id gDev = nil;
 
-typedef id (*fn_init)(id, SEL, uint32_t, id, NSError **, id);
-typedef BOOL (*fn_open)(id, SEL, uint64_t, NSError **);
-typedef void (*fn_close)(id, SEL, uint32_t);
+typedef id (*fn_init)(id, SEL, uint32_t, id, NSError * __autoreleasing *, id);
+typedef BOOL (*fn_open)(id, SEL, uint64_t, NSError * __autoreleasing *);
 typedef const void *(*fn_cfg)(id, SEL);
-typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError **);
+typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError * __autoreleasing *);
 
 static BOOL OpenQ2U(void) {
     if (gDev) return YES;
@@ -124,14 +120,16 @@ static BOOL OpenQ2U(void) {
     uint32_t serv = FindQ2UService();
     if (!serv) { printf("no Q2U service\n"); return NO; }
     dispatch_queue_t q = dispatch_queue_create("micgain.q", NULL);
+    NSError *err = nil;
     fn_init initFn = (fn_init)(void *)objc_msgSend;
     gDev = initFn([devCls alloc],
                   sel_registerName("initWithIOService:queue:error:interestHandler:"),
-                  serv, (__bridge id)q, &gErr, nil);
-    if (!gDev) { printf("initWithIOService failed: %s\n", gErr.localizedDescription.UTF8String); return NO; }
+                  serv, q, &err, nil);
+    if (!gDev) { printf("initWithIOService failed: %s\n", err ? err.localizedDescription.UTF8String : "?"); return NO; }
+    err = nil;
     fn_open openFn = (fn_open)(void *)objc_msgSend;
-    BOOL ok = openFn(gDev, sel_registerName("openWithOptions:error:"), 0, &gErr);
-    printf("openWithOptions ok=%d err=%s\n", ok, gErr ? gErr.localizedDescription.UTF8String : "nil");
+    BOOL ok = openFn(gDev, sel_registerName("openWithOptions:error:"), 0, &err);
+    printf("openWithOptions ok=%d err=%s\n", ok, err ? err.localizedDescription.UTF8String : "nil");
     if (!ok) return NO;
     fn_cfg cfgFn = (fn_cfg)(void *)objc_msgSend;
     const uint8_t *cfg = (const uint8_t *)cfgFn(gDev, sel_registerName("configurationDescriptor"));
