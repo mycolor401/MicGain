@@ -1,8 +1,6 @@
 // micgainctl —— 查/设置 USB 麦克风（Samson Q2U）的输入音量
 // 用法：
 //   micgainctl list        列出 CoreAudio HAL 音频设备
-//   micgainctl get         打印 Q2U 输入音量
-//   micgainctl set <0-100> 设 Q2U 输入音量（HAL，iOS 上大概率无效）
 //   micgainctl probe       探测 IOUSBHost 框架：类/方法、IOServiceOpen 返回码
 
 #import <Foundation/Foundation.h>
@@ -19,8 +17,6 @@
 #define AO_DEV_PROP_TRANSPORT    'tran'
 #define AO_DEV_PROP_STREAMS      'stm#'
 #define AO_DEV_PROP_VOL_SCALAR   'volm'
-#define AO_DEV_PROP_VOL_DB       'vold'
-#define AO_DEV_PROP_VOL_DBRANGE  'vdrc'
 #define AO_ELEMENT_MAIN          0
 
 typedef uint32_t AOID;
@@ -30,8 +26,6 @@ typedef struct {
     uint32_t mScope;
     uint32_t mElement;
 } AOAddr;
-
-typedef struct { double mMinimum; double mMaximum; } AOValueRange;
 
 typedef int32_t (*fn_getdata)(AOID, const AOAddr *, uint32_t, const void *, uint32_t *, void *);
 typedef int32_t (*fn_getsizedata)(AOID, const AOAddr *, uint32_t, const void *, uint32_t *);
@@ -127,7 +121,7 @@ static void PrintDevices(BOOL verbose) {
 
 // ---------- IOUSBHost 探测 ----------
 
-typedef uint32_t (*fn_IOServiceMatching)(const char *);
+typedef CFMutableDictionaryRef (*fn_IOServiceMatching)(const char *);
 typedef uint32_t (*fn_IOServiceGetMatchingServices)(uint32_t mainPort, CFDictionaryRef matching, uint32_t *existing);
 typedef uint32_t (*fn_IOIteratorNext)(uint32_t iter);
 typedef uint32_t (*fn_IOServiceOpen)(uint32_t service, uint32_t owningTask, uint32_t type, uint32_t *connect);
@@ -174,7 +168,7 @@ static void MGProbeIOKit(void) {
     printf("syms: %p %p %p %p %p\n", matching, getm, next, open, prop);
     if (!matching || !getm || !next || !open || !prop) return;
 
-    CFDictionaryRef dict = (CFDictionaryRef)matching("IOUSBHostDevice");
+    CFDictionaryRef dict = matching("IOUSBHostDevice");
     uint32_t iter = 0;
     uint32_t kr = getm(0, dict, &iter);
     printf("IOServiceGetMatchingServices kr=0x%x iter=0x%x\n", kr, iter);
@@ -208,9 +202,7 @@ int main(int argc, char *argv[]) {
             return 0;
         }
         if (!AOLoad()) return 1;
-        if ([cmd isEqualToString:@"list"]) {
-            PrintDevices(YES);
-        } else if ([cmd isEqualToString:@"get"] || [cmd isEqualToString:@"set"]) {
+        if ([cmd isEqualToString:@"list"] || [cmd isEqualToString:@"get"] || [cmd isEqualToString:@"set"]) {
             PrintDevices(YES);
         } else {
             printf("usage: micgainctl list | probe\n");
