@@ -99,6 +99,9 @@ jobs:
           mkdir -p /tmp/rh
           cp -R /tmp/rl/DEBIAN /tmp/rh/
           cp -R /tmp/rl/var/jb/. /tmp/rh/
+          for f in /tmp/rh/usr/bin/micgainctl /tmp/rh/usr/bin/micgaind; do
+            if [ -f "$f" ]; then ldid -S"$GITHUB_WORKSPACE/tool/entitlements.plist" "$f"; echo "signed $f"; fi
+          done
           VER=$(grep '^Version:' /tmp/rh/DEBIAN/control | awk '{print $2}')
           sed -i '' 's/^Architecture: .*/Architecture: iphoneos-arm64e/' /tmp/rh/DEBIAN/control
           sed -i '' "s/^Version: .*/Version: ${VER}-roothide/" /tmp/rh/DEBIAN/control
