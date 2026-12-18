@@ -69,6 +69,10 @@ jobs:
           DEB=$(ls packages/*_iphoneos-arm64.deb | head -1)
           dpkg-deb -x "$DEB" /tmp/pkgx
           find /tmp/pkgx -name micgainctl -type f -exec cp {} out/micgainctl \;
+          if [ -f tool/entitlements.plist ] && [ -f out/micgainctl ]; then
+            ldid -S"$PWD/tool/entitlements.plist" out/micgainctl || true
+            ldid -e out/micgainctl | head -3 || true
+          fi
           ls -la out
 
       - name: Upload log to release
