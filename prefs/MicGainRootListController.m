@@ -31,13 +31,6 @@ static void MGWriteNumber(NSString *key, double value) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kMGDomain);
 }
 
-static void MGWriteBool(NSString *key, BOOL value) {
-    CFPreferencesSetAppValue((__bridge CFStringRef)key,
-                             value ? kCFBooleanTrue : kCFBooleanFalse,
-                             (__bridge CFStringRef)kMGDomain);
-    CFPreferencesAppSynchronize((__bridge CFStringRef)kMGDomain);
-}
-
 static NSString *MGReadDiagString(NSString *key) {
     CFStringRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key,
                                               (__bridge CFStringRef)kMGDiagDomain);
