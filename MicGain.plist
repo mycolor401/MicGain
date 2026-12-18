@@ -1,5 +1,15 @@
 {
     Filter = {
         Mode = Any;
+        Bundles = (
+            "com.apple.VoiceMemos",
+            "com.apple.Preferences",
+            "com.apple.springboard",
+            "com.apple.MobileSMS",
+            "com.tencent.xin",
+            "com.apple.mobileslideshow",
+            "com.apple.mobilephone",
+            "com.apple.InCallService"
+        );
     };
 }
