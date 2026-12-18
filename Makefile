@@ -13,7 +13,7 @@ MicGain_FILES = Tweak.x
 MicGain_CFLAGS = -fobjc-arc -Wno-undeclared-selector -Wno-deprecated-declarations
 MicGain_FRAMEWORKS = Foundation
 
-SUBPROJECTS = prefs
+SUBPROJECTS = prefs tool
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 include $(THEOS_MAKE_PATH)/aggregate.mk
