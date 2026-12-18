@@ -10,8 +10,10 @@
 #import <math.h>
 #import <glob.h>
 
-static NSString * const kPrefsPath = @"/var/mobile/Library/Preferences/com.jdev.micgain.plist";
-static NSString * const kLogPath   = @"/var/mobile/Library/Preferences/com.jdev.micgain.daemon.log";
+// 注意：daemon 跑在真实 rootfs 视角，设置 app 写的是 AppGroup 下的 jbroot 副本
+static NSString * const kPrefsPath  = @"/var/mobile/Library/Preferences/com.jdev.micgain.plist";
+static NSString * const kAppGroupGlob = @"/private/var/mobile/Containers/Shared/AppGroup/.jbroot-*/var/mobile/Library/Preferences/com.jdev.micgain.plist";
+static NSString * const kLogPath    = @"/var/mobile/Library/Preferences/com.jdev.micgain.daemon.log";
 
 static void DLog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -98,10 +100,11 @@ static uint8_t gBma[16];
 static id gDev = nil;
 
 typedef id (*fn_init)(id, SEL, uint32_t, id, NSError * __autoreleasing *, id);
-typedef id (*fn_init_options)(id, SEL, uint32_t, uint64_t, id, NSError * __autoreleasing *, id);
 typedef BOOL (*fn_open)(id, SEL, uint64_t, NSError * __autoreleasing *);
 typedef const void *(*fn_cfg)(id, SEL);
 typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError * __autoreleasing *);
+
+static int16_t UACRead(uint8_t ch, BOOL *okp);
 
 static void ParseConfig(const uint8_t *p) {
     if (!p) return;
@@ -113,24 +116,29 @@ static void ParseConfig(const uint8_t *p) {
         uint8_t type = p[off + 1];
         if (type == 4 && len >= 9) {
             if (p[off + 5] == 1 && p[off + 6] == 1) gACInterface = p[off + 2];
-        } else if (type == 0x24 && len >= 5 && p[off + 2] == 0x06) {
+        } else if (type == 0x24 && len >= 7 && p[off + 2] == 0x06) {
             gFeatureUnit = p[off + 3];
-            gNumControls = len - 4;
-            if (gNumControls > 16) gNumControls = 16;
-            for (int i = 0; i < gNumControls; i++) gBma[i] = p[off + 4 + i];
+            uint8_t bCS = p[off + 5];
+            if (bCS == 0) bCS = 1;
+            int totalCtl = len - 6;
+            int cnt = totalCtl / bCS;
+            if (cnt > 16) cnt = 16;
+            gNumControls = cnt;
+            for (int i = 0; i < cnt; i++) {
+                uint16_t v = 0;
+                for (int k = 0; k < bCS && k < 2; k++)
+                    v |= (uint16_t)p[off + 6 + i * bCS + k] << (8 * k);
+                gBma[i] = (uint8_t)v;
+            }
+            char hex[160]; int n = 0;
+            for (int i = 0; i < len && i < 32 && n < 150; i++)
+                n += snprintf(hex + n, sizeof(hex) - (size_t)n, "%02x ", p[off + i]);
+            DLog(@"FU desc len=%u bUnitID=%u bSourceID=%u bCS=%u: %s", len, p[off + 3], p[off + 4], bCS, hex);
+            for (int i = 0; i < cnt; i++)
+                DLog(@"   ctl[%d]=0x%02x mute=%d vol=%d", i, gBma[i],
+                     (gBma[i] & 1) ? 1 : 0, (gBma[i] & 2) ? 1 : 0);
         }
         off += len;
-    }
-}
-
-static void LogServiceDiagnostics(uint32_t serv) {
-    DLog(@"serv=0x%x uid=%d euid=%d", serv, getuid(), geteuid());
-    if (!sOpen) { DLog(@"no IOServiceOpen symbol"); return; }
-    for (uint32_t t = 0; t < 4; t++) {
-        uint32_t conn = 0;
-        uint32_t kr = sOpen(serv, mach_task_self(), t, &conn);
-        DLog(@"IOServiceOpen(type=%u) kr=0x%x conn=0x%x", t, kr, conn);
-        if (kr == 0 && sClose) sClose(conn);
     }
 }
 
@@ -143,40 +151,36 @@ static BOOL OpenDevice(BOOL verbose) {
     uint32_t serv = FindQ2UService();
     if (!serv) { if (verbose) DLog(@"Q2U 未连接"); return NO; }
 
-    if (verbose) LogServiceDiagnostics(serv);
-
     dispatch_queue_t q = dispatch_queue_create("micgaind.q", NULL);
     NSError *err = nil;
     fn_init initFn = (fn_init)(void *)objc_msgSend;
     gDev = initFn([cls alloc],
                   sel_registerName("initWithIOService:queue:error:interestHandler:"),
                   serv, q, &err, nil);
-    if (!gDev && verbose) {
-        DLog(@"init(3arg) failed: %@ domain=%@ code=%ld info=%@",
-             err.localizedDescription, err.domain, (long)err.code, err.userInfo);
-    }
     if (!gDev) {
-        err = nil;
-        fn_init_options initOptFn = (fn_init_options)(void *)objc_msgSend;
-        gDev = initOptFn([cls alloc],
-                         sel_registerName("initWithIOService:options:queue:error:interestHandler:"),
-                         serv, 0, q, &err, nil);
-        if (!gDev && verbose) {
-            DLog(@"init(options=0) failed: %@ domain=%@ code=%ld",
-                 err.localizedDescription, err.domain, (long)err.code);
-        }
+        if (verbose) DLog(@"initWithIOService failed: %@", err.localizedDescription);
+        return NO;
     }
-    if (!gDev) return NO;
-
     err = nil;
     fn_open openFn = (fn_open)(void *)objc_msgSend;
     BOOL ok = openFn(gDev, sel_registerName("openWithOptions:error:"), 0, &err);
-    if (!ok) { if (verbose) DLog(@"openWithOptions failed: %@ code=%ld", err.localizedDescription, (long)err.code); gDev = nil; return NO; }
+    if (!ok) {
+        if (verbose) DLog(@"openWithOptions failed: %@", err.localizedDescription);
+        gDev = nil;
+        return NO;
+    }
     fn_cfg cfgFn = (fn_cfg)(void *)objc_msgSend;
     const uint8_t *cfg = (const uint8_t *)cfgFn(gDev, sel_registerName("configurationDescriptor"));
     gACInterface = 0xFF; gFeatureUnit = 0; gNumControls = 0;
     ParseConfig(cfg);
-    if (verbose) DLog(@"opened Q2U AC iface=%u unit=%u controls=%d", gACInterface, gFeatureUnit, gNumControls);
+    if (verbose) {
+        DLog(@"opened Q2U AC iface=%u unit=%u controls=%d", gACInterface, gFeatureUnit, gNumControls);
+        for (int i = 0; i < gNumControls; i++) {
+            BOOL ok2 = NO;
+            int16_t v = UACRead((uint8_t)i, &ok2);
+            DLog(@"   GET_CUR ch=%d ok=%d raw=%d dB=%.2f", i, ok2, v, v / 256.0);
+        }
+    }
     return YES;
 }
 
@@ -213,14 +217,20 @@ static int16_t UACRead(uint8_t ch, BOOL *okp) {
 // ---------- 偏好 ----------
 
 static NSString *FindPrefsPath(void) {
-    if ([[NSFileManager defaultManager] fileExistsAtPath:kPrefsPath]) return kPrefsPath;
-    const char *pat = "/var/containers/Bundle/Application/.jbroot-*/var/mobile/Library/Preferences/com.jdev.micgain.plist";
+    // 1) 优先 AppGroup 下的 jbroot 副本（设置 app 写的就是这里）
     glob_t g;
-    if (glob(pat, 0, NULL, &g) == 0 && g.gl_pathc > 0) {
-        NSString *p = [NSString stringWithUTF8String:g.gl_pathv[0]];
+    if (glob([kAppGroupGlob UTF8String], 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+        NSString *p = nil;
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:
+                               [NSString stringWithUTF8String:g.gl_pathv[i]]];
+            if (d && d[@"gain"]) { p = [NSString stringWithUTF8String:g.gl_pathv[i]]; break; }
+        }
         globfree(&g);
-        return p;
+        if (p) return p;
     }
+    // 2) 退回到普通路径
+    if ([[NSFileManager defaultManager] fileExistsAtPath:kPrefsPath]) return kPrefsPath;
     return nil;
 }
 
@@ -258,10 +268,13 @@ int main(int argc, char *argv[]) {
                             int n = 0;
                             for (int i = 0; i < gNumControls; i++) {
                                 if (!(gBma[i] & 2)) continue;
-                                if (UACWrite((uint8_t)i, raw)) n++;
+                                BOOL w = UACWrite((uint8_t)i, raw);
+                                BOOL ok2 = NO;
+                                int16_t back = UACRead((uint8_t)i, &ok2);
+                                DLog(@"   ch=%d write=%d read.ok=%d read=%.2f dB", i, w, ok2, back / 256.0);
+                                if (w) n++;
                             }
-                            BOOL ok = YES; int16_t back = UACRead(1, &ok);
-                            DLog(@"apply gain=%.2f db=%.1f raw=%d wrote=%d read=%.2f", gain, db, raw, n, back / 256.0);
+                            DLog(@"apply gain=%.2f db=%.1f raw=%d wrote=%d", gain, db, raw, n);
                             if (n > 0) applied = gain;
                         }
                     }
