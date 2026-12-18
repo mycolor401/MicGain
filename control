@@ -1,6 +1,6 @@
 Package: com.jdev.micgain
 Name: MicGain
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Description: 在设置里调节 USB 麦克风（Samson Q2U）的输入增益
 Maintainer: iOS Developer <dev@example.com>
