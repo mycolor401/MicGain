@@ -10,10 +10,10 @@
 #import <math.h>
 #import <glob.h>
 
-// 注意：daemon 跑在真实 rootfs 视角，设置 app 写的是 AppGroup 下的 jbroot 副本
-static NSString * const kPrefsPath  = @"/var/mobile/Library/Preferences/com.jdev.micgain.plist";
+// daemon 跑在真实 rootfs 视角，设置 app 写的是 AppGroup 下的 jbroot 副本
+static NSString * const kPrefsPath    = @"/var/mobile/Library/Preferences/com.jdev.micgain.plist";
 static NSString * const kAppGroupGlob = @"/private/var/mobile/Containers/Shared/AppGroup/.jbroot-*/var/mobile/Library/Preferences/com.jdev.micgain.plist";
-static NSString * const kLogPath    = @"/var/mobile/Library/Preferences/com.jdev.micgain.daemon.log";
+static NSString * const kLogPath      = @"/var/mobile/Library/Preferences/com.jdev.micgain.daemon.log";
 
 static void DLog(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -106,6 +106,17 @@ typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError * __autorelea
 
 static int16_t UACRead(uint8_t ch, BOOL *okp);
 
+// 解析出来的终端 / 单元
+static struct { uint8_t id; uint16_t type; } gTerm[16];
+static int gNTerm = 0;
+static struct { uint8_t id; uint8_t src; int n; uint8_t ctl[16]; } gFU[8];
+static int gNFU = 0;
+
+static uint16_t TermType(uint8_t id) {
+    for (int i = 0; i < gNTerm; i++) if (gTerm[i].id == id) return gTerm[i].type;
+    return 0;
+}
+
 static void ParseConfig(const uint8_t *p) {
     if (!p) return;
     uint16_t total = (uint16_t)(p[2] | (p[3] << 8));
@@ -116,30 +127,67 @@ static void ParseConfig(const uint8_t *p) {
         uint8_t type = p[off + 1];
         if (type == 4 && len >= 9) {
             if (p[off + 5] == 1 && p[off + 6] == 1) gACInterface = p[off + 2];
+        } else if (type == 0x24 && len >= 6 && p[off + 2] == 0x02) {
+            // INPUT_TERMINAL
+            uint8_t tid = p[off + 3];
+            uint16_t ttype = (uint16_t)(p[off + 4] | (p[off + 5] << 8));
+            if (gNTerm < 16) { gTerm[gNTerm].id = tid; gTerm[gNTerm].type = ttype; gNTerm++; }
+            DLog(@"IT id=%u type=0x%04x", tid, ttype);
         } else if (type == 0x24 && len >= 7 && p[off + 2] == 0x06) {
-            gFeatureUnit = p[off + 3];
+            // FEATURE_UNIT
+            uint8_t uid = p[off + 3];
+            uint8_t src = p[off + 4];
             uint8_t bCS = p[off + 5];
             if (bCS == 0) bCS = 1;
-            int totalCtl = len - 6;
-            int cnt = totalCtl / bCS;
+            int cnt = (len - 6) / bCS;
             if (cnt > 16) cnt = 16;
-            gNumControls = cnt;
-            for (int i = 0; i < cnt; i++) {
-                uint16_t v = 0;
-                for (int k = 0; k < bCS && k < 2; k++)
-                    v |= (uint16_t)p[off + 6 + i * bCS + k] << (8 * k);
-                gBma[i] = (uint8_t)v;
+            if (gNFU < 8) {
+                gFU[gNFU].id = uid; gFU[gNFU].src = src; gFU[gNFU].n = cnt;
+                for (int i = 0; i < cnt; i++) {
+                    uint16_t v = 0;
+                    for (int k = 0; k < bCS && k < 2; k++)
+                        v |= (uint16_t)p[off + 6 + i * bCS + k] << (8 * k);
+                    gFU[gNFU].ctl[i] = (uint8_t)v;
+                }
+                DLog(@"FU id=%u src=%u bCS=%u ctl0=0x%02x ctl1=0x%02x ctl2=0x%02x",
+                     uid, src, bCS, gFU[gNFU].ctl[0], cnt > 1 ? gFU[gNFU].ctl[1] : 0,
+                     cnt > 2 ? gFU[gNFU].ctl[2] : 0);
+                gNFU++;
             }
-            char hex[160]; int n = 0;
-            for (int i = 0; i < len && i < 32 && n < 150; i++)
-                n += snprintf(hex + n, sizeof(hex) - (size_t)n, "%02x ", p[off + i]);
-            DLog(@"FU desc len=%u bUnitID=%u bSourceID=%u bCS=%u: %s", len, p[off + 3], p[off + 4], bCS, hex);
-            for (int i = 0; i < cnt; i++)
-                DLog(@"   ctl[%d]=0x%02x mute=%d vol=%d", i, gBma[i],
-                     (gBma[i] & 1) ? 1 : 0, (gBma[i] & 2) ? 1 : 0);
         }
         off += len;
     }
+}
+
+static void ChooseMicFeatureUnit(void) {
+    gFeatureUnit = 0;
+    gNumControls = 0;
+    memset(gBma, 0, sizeof(gBma));
+    int chosen = -1;
+    // 1) source 终端类型是 Microphone (0x0201) 且有通道音量
+    for (int i = 0; i < gNFU; i++) {
+        if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) == 0x0201) { chosen = i; break; }
+    }
+    // 2) 退而求其次：任意有通道音量且 source 不是 speaker 的
+    if (chosen < 0) {
+        for (int i = 0; i < gNFU; i++) {
+            if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2) && TermType(gFU[i].src) != 0x0301) { chosen = i; break; }
+        }
+    }
+    // 3) 最后：任意有通道音量的
+    if (chosen < 0) {
+        for (int i = 0; i < gNFU; i++) {
+            if (gFU[i].n > 1 && (gFU[i].ctl[1] & 2)) { chosen = i; break; }
+        }
+    }
+    if (chosen < 0) {
+        DLog(@"no volume feature unit found (nFU=%d nTerm=%d)", gNFU, gNTerm);
+        return;
+    }
+    gFeatureUnit = gFU[chosen].id;
+    gNumControls = gFU[chosen].n;
+    for (int i = 0; i < gNumControls; i++) gBma[i] = gFU[chosen].ctl[i];
+    DLog(@"chosen FU id=%u src=%u controls=%d", gFeatureUnit, gFU[chosen].src, gNumControls);
 }
 
 static BOOL OpenDevice(BOOL verbose) {
@@ -171,10 +219,11 @@ static BOOL OpenDevice(BOOL verbose) {
     }
     fn_cfg cfgFn = (fn_cfg)(void *)objc_msgSend;
     const uint8_t *cfg = (const uint8_t *)cfgFn(gDev, sel_registerName("configurationDescriptor"));
-    gACInterface = 0xFF; gFeatureUnit = 0; gNumControls = 0;
+    gACInterface = 0xFF; gNTerm = 0; gNFU = 0;
     ParseConfig(cfg);
+    ChooseMicFeatureUnit();
     if (verbose) {
-        DLog(@"opened Q2U AC iface=%u unit=%u controls=%d", gACInterface, gFeatureUnit, gNumControls);
+        DLog(@"opened Q2U AC iface=%u FU=%u controls=%d", gACInterface, gFeatureUnit, gNumControls);
         for (int i = 0; i < gNumControls; i++) {
             BOOL ok2 = NO;
             int16_t v = UACRead((uint8_t)i, &ok2);
@@ -217,7 +266,6 @@ static int16_t UACRead(uint8_t ch, BOOL *okp) {
 // ---------- 偏好 ----------
 
 static NSString *FindPrefsPath(void) {
-    // 1) 优先 AppGroup 下的 jbroot 副本（设置 app 写的就是这里）
     glob_t g;
     if (glob([kAppGroupGlob UTF8String], 0, NULL, &g) == 0 && g.gl_pathc > 0) {
         NSString *p = nil;
@@ -229,7 +277,6 @@ static NSString *FindPrefsPath(void) {
         globfree(&g);
         if (p) return p;
     }
-    // 2) 退回到普通路径
     if ([[NSFileManager defaultManager] fileExistsAtPath:kPrefsPath]) return kPrefsPath;
     return nil;
 }
