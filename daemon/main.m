@@ -41,6 +41,8 @@ typedef CFMutableDictionaryRef (*fn_IOServiceMatching)(const char *);
 typedef uint32_t (*fn_IOServiceGetMatchingServices)(uint32_t, CFDictionaryRef, uint32_t *);
 typedef uint32_t (*fn_IOIteratorNext)(uint32_t);
 typedef uint32_t (*fn_IOObjectRelease)(uint32_t);
+typedef uint32_t (*fn_IOServiceOpen)(uint32_t, uint32_t, uint32_t, uint32_t *);
+typedef uint32_t (*fn_IOServiceClose)(uint32_t);
 typedef CFTypeRef (*fn_IORegistryEntryCreateCFProperty)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
 
 typedef struct __attribute__((packed)) {
@@ -55,6 +57,8 @@ static fn_IOServiceMatching sMatching;
 static fn_IOServiceGetMatchingServices sGetMatching;
 static fn_IOIteratorNext sNext;
 static fn_IOObjectRelease sRelease;
+static fn_IOServiceOpen sOpen;
+static fn_IOServiceClose sClose;
 static fn_IORegistryEntryCreateCFProperty sProp;
 
 static BOOL LoadIOKit(void) {
@@ -64,6 +68,8 @@ static BOOL LoadIOKit(void) {
     sGetMatching = (fn_IOServiceGetMatchingServices)dlsym(h, "IOServiceGetMatchingServices");
     sNext = (fn_IOIteratorNext)dlsym(h, "IOIteratorNext");
     sRelease = (fn_IOObjectRelease)dlsym(h, "IOObjectRelease");
+    sOpen = (fn_IOServiceOpen)dlsym(h, "IOServiceOpen");
+    sClose = (fn_IOServiceClose)dlsym(h, "IOServiceClose");
     sProp = (fn_IORegistryEntryCreateCFProperty)dlsym(h, "IORegistryEntryCreateCFProperty");
     return sMatching && sGetMatching && sNext && sProp;
 }
@@ -92,6 +98,7 @@ static uint8_t gBma[16];
 static id gDev = nil;
 
 typedef id (*fn_init)(id, SEL, uint32_t, id, NSError * __autoreleasing *, id);
+typedef id (*fn_init_options)(id, SEL, uint32_t, uint64_t, id, NSError * __autoreleasing *, id);
 typedef BOOL (*fn_open)(id, SEL, uint64_t, NSError * __autoreleasing *);
 typedef const void *(*fn_cfg)(id, SEL);
 typedef BOOL (*fn_send)(id, SEL, MGUsbReq, id, uint64_t *, NSError * __autoreleasing *);
@@ -116,6 +123,17 @@ static void ParseConfig(const uint8_t *p) {
     }
 }
 
+static void LogServiceDiagnostics(uint32_t serv) {
+    DLog(@"serv=0x%x uid=%d euid=%d", serv, getuid(), geteuid());
+    if (!sOpen) { DLog(@"no IOServiceOpen symbol"); return; }
+    for (uint32_t t = 0; t < 4; t++) {
+        uint32_t conn = 0;
+        uint32_t kr = sOpen(serv, mach_task_self(), t, &conn);
+        DLog(@"IOServiceOpen(type=%u) kr=0x%x conn=0x%x", t, kr, conn);
+        if (kr == 0 && sClose) sClose(conn);
+    }
+}
+
 static BOOL OpenDevice(BOOL verbose) {
     if (gDev) return YES;
     void *h = dlopen("/System/Library/PrivateFrameworks/IOUSBHost.framework/IOUSBHost", RTLD_NOW);
@@ -124,17 +142,36 @@ static BOOL OpenDevice(BOOL verbose) {
     if (!cls) { if (verbose) DLog(@"no IOUSBHostDevice class"); return NO; }
     uint32_t serv = FindQ2UService();
     if (!serv) { if (verbose) DLog(@"Q2U 未连接"); return NO; }
+
+    if (verbose) LogServiceDiagnostics(serv);
+
     dispatch_queue_t q = dispatch_queue_create("micgaind.q", NULL);
     NSError *err = nil;
     fn_init initFn = (fn_init)(void *)objc_msgSend;
     gDev = initFn([cls alloc],
                   sel_registerName("initWithIOService:queue:error:interestHandler:"),
                   serv, q, &err, nil);
-    if (!gDev) { if (verbose) DLog(@"initWithIOService failed: %@", err.localizedDescription); return NO; }
+    if (!gDev && verbose) {
+        DLog(@"init(3arg) failed: %@ domain=%@ code=%ld info=%@",
+             err.localizedDescription, err.domain, (long)err.code, err.userInfo);
+    }
+    if (!gDev) {
+        err = nil;
+        fn_init_options initOptFn = (fn_init_options)(void *)objc_msgSend;
+        gDev = initOptFn([cls alloc],
+                         sel_registerName("initWithIOService:options:queue:error:interestHandler:"),
+                         serv, 0, q, &err, nil);
+        if (!gDev && verbose) {
+            DLog(@"init(options=0) failed: %@ domain=%@ code=%ld",
+                 err.localizedDescription, err.domain, (long)err.code);
+        }
+    }
+    if (!gDev) return NO;
+
     err = nil;
     fn_open openFn = (fn_open)(void *)objc_msgSend;
     BOOL ok = openFn(gDev, sel_registerName("openWithOptions:error:"), 0, &err);
-    if (!ok) { if (verbose) DLog(@"openWithOptions failed: %@", err.localizedDescription); gDev = nil; return NO; }
+    if (!ok) { if (verbose) DLog(@"openWithOptions failed: %@ code=%ld", err.localizedDescription, (long)err.code); gDev = nil; return NO; }
     fn_cfg cfgFn = (fn_cfg)(void *)objc_msgSend;
     const uint8_t *cfg = (const uint8_t *)cfgFn(gDev, sel_registerName("configurationDescriptor"));
     gACInterface = 0xFF; gFeatureUnit = 0; gNumControls = 0;
@@ -210,17 +247,13 @@ int main(int argc, char *argv[]) {
         for (;;) {
             @autoreleasepool {
                 BOOL enabled = YES; double gain = 0.5;
-                if (!ReadPrefs(&enabled, &gain)) {
-                    sleep(1);
-                    continue;
-                }
+                if (!ReadPrefs(&enabled, &gain)) { sleep(1); continue; }
                 if (!enabled) { sleep(1); continue; }
                 if (applied < 0 || fabs(gain - applied) > 0.0005) {
                     if (gDev || time(NULL) - lastTry >= 5) {
                         lastTry = time(NULL);
                         if (OpenDevice(applied < 0)) {
-                            double db = -14.0 + 36.0 * gain / 100.0 * 100.0 / 100.0; // placeholder
-                            db = -14.0 + 36.0 * gain;
+                            double db = -14.0 + 36.0 * gain;
                             int16_t raw = (int16_t)lround(db * 256.0);
                             int n = 0;
                             for (int i = 0; i < gNumControls; i++) {
