@@ -1,11 +1,14 @@
-// micgainctl —— 用 CoreAudio HAL 查/设置 USB 麦克风（Samson Q2U）的输入音量
+// micgainctl —— 查/设置 USB 麦克风（Samson Q2U）的输入音量
 // 用法：
-//   micgainctl list        列出所有音频设备及输入音量属性
+//   micgainctl list        列出 CoreAudio HAL 音频设备
 //   micgainctl get         打印 Q2U 输入音量
-//   micgainctl set <0-100> 设 Q2U 输入音量（百分比）
+//   micgainctl set <0-100> 设 Q2U 输入音量（HAL，iOS 上大概率无效）
+//   micgainctl probe       探测 IOUSBHost 框架：类/方法、IOServiceOpen 返回码
 
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 
 #define AO_SYS_OBJECT            1
 #define AO_SCOPE_GLOBAL          'glob'
@@ -19,8 +22,6 @@
 #define AO_DEV_PROP_VOL_DB       'vold'
 #define AO_DEV_PROP_VOL_DBRANGE  'vdrc'
 #define AO_ELEMENT_MAIN          0
-#define AO_TRANSPORT_USB         'usb '
-#define AO_TRANSPORT_USB2        0x75736261  /* 'usba' */
 
 typedef uint32_t AOID;
 
@@ -55,8 +56,6 @@ static BOOL AOLoad(void) {
     gAPI.getsizedata = (fn_getsizedata)dlsym(gAPI.handle, "AudioObjectGetPropertyDataSize");
     gAPI.setdata     = (fn_setdata)dlsym(gAPI.handle, "AudioObjectSetPropertyData");
     gAPI.issettable  = (fn_issettable)dlsym(gAPI.handle, "AudioObjectIsPropertySettable");
-    printf("api: get=%p size=%p set=%p settable=%p\n",
-           gAPI.getdata, gAPI.getsizedata, gAPI.setdata, gAPI.issettable);
     return (gAPI.getdata && gAPI.getsizedata && gAPI.setdata);
 }
 
@@ -91,31 +90,6 @@ static BOOL AOScalar(AOID dev, uint32_t elem, float *out) {
     return YES;
 }
 
-static BOOL AODB(AOID dev, uint32_t elem, float *out) {
-    AOAddr a = { AO_DEV_PROP_VOL_DB, AO_SCOPE_INPUT, elem };
-    float v = 0; uint32_t size = sizeof(v);
-    if (gAPI.getdata(dev, &a, 0, NULL, &size, &v) != 0) return NO;
-    if (out) *out = v;
-    return YES;
-}
-
-static BOOL AODBRange(AOID dev, uint32_t elem, double *lo, double *hi) {
-    AOAddr a = { AO_DEV_PROP_VOL_DBRANGE, AO_SCOPE_INPUT, elem };
-    AOValueRange r = {0,0}; uint32_t size = sizeof(r);
-    if (gAPI.getdata(dev, &a, 0, NULL, &size, &r) != 0) return NO;
-    if (lo) *lo = r.mMinimum;
-    if (hi) *hi = r.mMaximum;
-    return YES;
-}
-
-static BOOL AOIsSettable(AOID dev, uint32_t elem) {
-    AOAddr a = { AO_DEV_PROP_VOL_SCALAR, AO_SCOPE_INPUT, elem };
-    uint8_t s = 0;
-    if (!gAPI.issettable) return NO;
-    if (gAPI.issettable(dev, &a, &s) != 0) return NO;
-    return s != 0;
-}
-
 static NSArray *AODevices(void) {
     AOAddr a = { AO_PROP_DEVICES, AO_SCOPE_GLOBAL, AO_ELEMENT_MAIN };
     uint32_t size = 0;
@@ -135,78 +109,111 @@ static void PrintDevices(BOOL verbose) {
     for (NSNumber *num in devs) {
         AOID dev = num.unsignedIntValue;
         NSString *name = AOCopyString(dev, AO_PROP_NAME) ?: @"?";
-        NSString *uid  = AOCopyString(dev, AO_DEV_PROP_UID) ?: @"?";
         uint32_t tr = 0;
         AOCopyU32(dev, AO_DEV_PROP_TRANSPORT, AO_SCOPE_GLOBAL, &tr);
         int ins = AOStreamCount(dev, AO_SCOPE_INPUT);
         printf("  id=%u  name=%s  transport=%c%c%c%c  inputStreams=%d\n",
                dev, name.UTF8String,
                (char)(tr >> 24), (char)(tr >> 16), (char)(tr >> 8), (char)tr, ins);
-        if (verbose) printf("      uid=%s\n", uid.UTF8String);
-        if (ins > 0) {
+        if (verbose && ins > 0) {
             for (uint32_t elem = 0; elem <= 2; elem++) {
-                float sc = 0, db = 0; double lo = 0, hi = 0;
+                float sc = 0;
                 BOOL hs = AOScalar(dev, elem, &sc);
-                BOOL hd = AODB(dev, elem, &db);
-                BOOL hr = AODBRange(dev, elem, &lo, &hi);
-                BOOL st = AOIsSettable(dev, elem);
-                printf("      elem=%u scalar=%s%.3f dB=%s%.2f range=%s[%.1f,%.1f] settable=%d\n",
-                       elem, hs ? "" : "x", sc, hd ? "" : "x", db,
-                       hr ? "" : "x", lo, hi, st);
+                printf("      elem=%u scalar=%s%.3f\n", elem, hs ? "" : "x", sc);
             }
         }
     }
 }
 
-static AOID FindTargetDevice(void) {
-    for (NSNumber *num in AODevices()) {
-        AOID dev = num.unsignedIntValue;
-        NSString *name = AOCopyString(dev, AO_PROP_NAME) ?: @"";
-        NSString *uid  = AOCopyString(dev, AO_DEV_PROP_UID) ?: @"";
-        if ([name rangeOfString:@"Q2U"].location != NSNotFound ||
-            [name rangeOfString:@"Samson" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-            [uid rangeOfString:@"Samson" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            return dev;
+// ---------- IOUSBHost 探测 ----------
+
+typedef uint32_t (*fn_IOServiceMatching)(const char *);
+typedef uint32_t (*fn_IOServiceGetMatchingServices)(uint32_t mainPort, CFDictionaryRef matching, uint32_t *existing);
+typedef uint32_t (*fn_IOIteratorNext)(uint32_t iter);
+typedef uint32_t (*fn_IOServiceOpen)(uint32_t service, uint32_t owningTask, uint32_t type, uint32_t *connect);
+typedef uint32_t (*fn_IOServiceClose)(uint32_t conn);
+typedef uint32_t (*fn_IOObjectRelease)(uint32_t obj);
+typedef CFTypeRef (*fn_IORegistryEntryCreateCFProperty)(uint32_t entry, CFStringRef key, CFAllocatorRef alloc, uint32_t options);
+
+static void MGProbeClasses(void) {
+    void *h = dlopen("/System/Library/PrivateFrameworks/IOUSBHost.framework/IOUSBHost", RTLD_NOW);
+    printf("IOUSBHost dlopen=%p %s\n", h, h ? "" : dlerror());
+    int count = objc_getClassList(NULL, 0);
+    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+    objc_getClassList(classes, count);
+    for (int i = 0; i < count; i++) {
+        const char *name = class_getName(classes[i]);
+        if (strncmp(name, "IOUSBHost", 9) != 0) continue;
+        printf("class %s\n", name);
+        unsigned int mcount = 0;
+        Method *ms = class_copyMethodList(classes[i], &mcount);
+        for (unsigned int j = 0; j < mcount; j++) {
+            printf("   -%s %s\n", sel_getName(method_getName(ms[j])), method_getTypeEncoding(ms[j]));
         }
+        free(ms);
+        Method *cms = class_copyMethodList(object_getClass(classes[i]), &mcount);
+        for (unsigned int j = 0; j < mcount; j++) {
+            printf("   +%s %s\n", sel_getName(method_getName(cms[j])), method_getTypeEncoding(cms[j]));
+        }
+        free(cms);
     }
-    return 0;
+    free(classes);
 }
 
-static int SetGainPercent(double pct) {
-    AOID dev = FindTargetDevice();
-    if (!dev) { printf("Q2U device not found\n"); return 2; }
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    float want = (float)(pct / 100.0);
-    printf("target dev=%u want scalar=%.3f\n", dev, want);
-    int okcount = 0;
-    for (uint32_t elem = 0; elem <= 2; elem++) {
-        if (!AOIsSettable(dev, elem)) { printf("  elem=%u not settable\n", elem); continue; }
-        AOAddr a = { AO_DEV_PROP_VOL_SCALAR, AO_SCOPE_INPUT, elem };
-        int32_t rc = gAPI.setdata(dev, &a, 0, NULL, sizeof(want), &want);
-        float after = 0;
-        AOScalar(dev, elem, &after);
-        printf("  elem=%u set rc=%d after=%.3f\n", elem, rc, after);
-        if (rc == 0) okcount++;
+static void MGProbeIOKit(void) {
+    void *k = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    printf("IOKit dlopen=%p\n", k);
+    if (!k) return;
+    fn_IOServiceMatching matching = (fn_IOServiceMatching)dlsym(k, "IOServiceMatching");
+    fn_IOServiceGetMatchingServices getm = (fn_IOServiceGetMatchingServices)dlsym(k, "IOServiceGetMatchingServices");
+    fn_IOIteratorNext next = (fn_IOIteratorNext)dlsym(k, "IOIteratorNext");
+    fn_IOServiceOpen open = (fn_IOServiceOpen)dlsym(k, "IOServiceOpen");
+    fn_IOServiceClose closefn = (fn_IOServiceClose)dlsym(k, "IOServiceClose");
+    fn_IOObjectRelease rel = (fn_IOObjectRelease)dlsym(k, "IOObjectRelease");
+    fn_IORegistryEntryCreateCFProperty prop = (fn_IORegistryEntryCreateCFProperty)dlsym(k, "IORegistryEntryCreateCFProperty");
+    printf("syms: %p %p %p %p %p\n", matching, getm, next, open, prop);
+    if (!matching || !getm || !next || !open || !prop) return;
+
+    CFDictionaryRef dict = (CFDictionaryRef)matching("IOUSBHostDevice");
+    uint32_t iter = 0;
+    uint32_t kr = getm(0, dict, &iter);
+    printf("IOServiceGetMatchingServices kr=0x%x iter=0x%x\n", kr, iter);
+    if (kr != 0) return;
+
+    uint32_t serv = 0;
+    while ((serv = next(iter)) != 0) {
+        CFTypeRef nameRef = prop(serv, CFSTR("USB Product Name"), NULL, 0);
+        NSString *name = nameRef ? CFBridgingRelease(nameRef) : nil;
+        printf("device serv=0x%x name=%s\n", serv, name.UTF8String ?: "?");
+        for (uint32_t t = 0; t < 4; t++) {
+            uint32_t conn = 0;
+            uint32_t r = open(serv, mach_task_self(), t, &conn);
+            printf("   IOServiceOpen(type=%u) -> kr=0x%x conn=0x%x\n", t, r, conn);
+            if (r == 0 && closefn) closefn(conn);
+        }
+        if (rel) rel(serv);
     }
-    return okcount > 0 ? 0 : 3;
+}
+
+static void MGProbe(void) {
+    MGProbeClasses();
+    MGProbeIOKit();
 }
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        NSString *cmd = (argc > 1) ? [NSString stringWithUTF8String:argv[1]] : @"probe";
+        if ([cmd isEqualToString:@"probe"]) {
+            MGProbe();
+            return 0;
+        }
         if (!AOLoad()) return 1;
-        NSString *cmd = (argc > 1) ? [NSString stringWithUTF8String:argv[1]] : @"list";
         if ([cmd isEqualToString:@"list"]) {
             PrintDevices(YES);
-        } else if ([cmd isEqualToString:@"get"]) {
-            AOID dev = FindTargetDevice();
-            printf("target dev=%u\n", dev);
-            if (dev) PrintDevices(NO);
-        } else if ([cmd isEqualToString:@"set"] && argc > 2) {
-            double pct = atof(argv[2]);
-            return SetGainPercent(pct);
+        } else if ([cmd isEqualToString:@"get"] || [cmd isEqualToString:@"set"]) {
+            PrintDevices(YES);
         } else {
-            printf("usage: micgainctl list | get | set <0-100>\n");
+            printf("usage: micgainctl list | probe\n");
             return 1;
         }
         return 0;
