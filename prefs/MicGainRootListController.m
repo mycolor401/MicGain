@@ -38,8 +38,8 @@ static NSString *MGReadDiagString(NSString *key) {
     return CFBridgingRelease(v);
 }
 
-static int MGCurrentPercent(void) {
-    double g = MGReadNumberIn(kMGDomain, @"gain", 0.5);
+static int MGPercentForKey(NSString *key) {
+    double g = MGReadNumberIn(kMGDomain, key, 0.5);
     if (g < 0.0) g = 0.0;
     if (g > 1.0) g = 1.0;
     return (int)lround(g * 100.0);
@@ -47,13 +47,9 @@ static int MGCurrentPercent(void) {
 
 static NSString *MGStatusText(void) {
     NSString *last = MGReadDiagString(@"last_apply");
-    NSString *ctor = MGReadDiagString(@"ctor");
-    NSString *s = @"还没应用过。请先去用 Q2U 录一次音（例如语音备忘录），再回来这里看。\n";
+    NSString *s = @"状态看 /var/mobile/Library/Preferences/com.jdev.micgain.daemon.log（daemon 日志）。\n改完百分比约 1 秒生效。\n";
     if (last.length > 0) {
-        s = [s stringByAppendingFormat:@"最近一次：%@\n", last];
-    }
-    if (ctor.length > 0) {
-        s = [s stringByAppendingFormat:@"插件加载：%@", ctor];
+        s = [s stringByAppendingFormat:@"最近一次(tweak)：%@\n", last];
     }
     return s;
 }
@@ -88,19 +84,30 @@ static NSString *MGStatusText(void) {
     NSMutableArray *specs = [NSMutableArray array];
 
     [specs addObject:[self groupSpecifier:@""
-                                   footer:@"这个值会写到 com.jdev.micgain，录制 App 激活音频会话时通过 AVAudioSession setInputGain 应用到 Q2U 的 USB 声卡。\n0% = 最小，100% = 最大（Q2U 硬件范围约 -14dB ~ +22dB），50% 是默认。"]];
+                                   footer:@"这两个值会写到 com.jdev.micgain，由后台的 micgaind 通过 USB Audio Class 直接改 Q2U 声卡：\n· 麦克风音量：-14 dB ~ +22 dB（0% ~ 100%）\n· 耳机音量：-30 dB ~ +32 dB（0% ~ 100%，Q2U 耳机口输出）\n改完约 1 秒生效，不需要重启。"]];
     [specs addObject:[self switchSpecifier:@"启用" key:@"enabled" def:YES]];
 
-    int pct = MGCurrentPercent();
-    PSSpecifier *gain = [PSSpecifier preferenceSpecifierNamed:[NSString stringWithFormat:@"麦克风增益　%d%%", pct]
+    int pct = MGPercentForKey(@"gain");
+    PSSpecifier *gain = [PSSpecifier preferenceSpecifierNamed:[NSString stringWithFormat:@"麦克风音量　%d%%", pct]
                                                         target:self
                                                            set:NULL
                                                            get:NULL
                                                         detail:nil
                                                           cell:PSButtonCell
                                                           edit:nil];
-    gain.buttonAction = @selector(editGain:);
+    gain.buttonAction = @selector(editMic:);
     [specs addObject:gain];
+
+    int hp = MGPercentForKey(@"hp");
+    PSSpecifier *hpSpec = [PSSpecifier preferenceSpecifierNamed:[NSString stringWithFormat:@"耳机音量　%d%%", hp]
+                                                          target:self
+                                                             set:NULL
+                                                             get:NULL
+                                                          detail:nil
+                                                            cell:PSButtonCell
+                                                            edit:nil];
+    hpSpec.buttonAction = @selector(editHp:);
+    [specs addObject:hpSpec];
 
     [specs addObject:[self groupSpecifier:@"状态" footer:MGStatusText()]];
 
@@ -111,7 +118,7 @@ static NSString *MGStatusText(void) {
                                                         detail:nil
                                                           cell:PSButtonCell
                                                           edit:nil];
-    reset.buttonAction = @selector(resetGain);
+    reset.buttonAction = @selector(resetAll);
     [specs addObject:reset];
 
     _specifiers = specs;
@@ -123,10 +130,10 @@ static NSString *MGStatusText(void) {
     [self reloadSpecifiers];
 }
 
-- (void)editGain:(PSSpecifier *)specifier {
-    int pct = MGCurrentPercent();
+- (void)promptPercentForTitle:(NSString *)title key:(NSString *)key {
+    int pct = MGPercentForKey(key);
 
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"麦克风增益"
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:@"输入 0 - 100 的百分比"
                                                             preferredStyle:UIAlertControllerStyleAlert];
     __weak MicGainRootListController *weakSelf = self;
@@ -151,15 +158,24 @@ static NSString *MGStatusText(void) {
         int v = [text intValue];
         if (v < 0) v = 0;
         if (v > 100) v = 100;
-        MGWriteNumber(@"gain", v / 100.0);
+        MGWriteNumber(key, v / 100.0);
         [weakSelf reloadSpecifiers];
     }]];
 
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)resetGain {
+- (void)editMic:(PSSpecifier *)specifier {
+    [self promptPercentForTitle:@"麦克风音量" key:@"gain"];
+}
+
+- (void)editHp:(PSSpecifier *)specifier {
+    [self promptPercentForTitle:@"耳机音量" key:@"hp"];
+}
+
+- (void)resetAll {
     MGWriteNumber(@"gain", 0.5);
+    MGWriteNumber(@"hp", 0.5);
     [self reloadSpecifiers];
 }
 
