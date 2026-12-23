@@ -73,6 +73,11 @@ jobs:
             ldid -S"$PWD/tool/entitlements.plist" out/micgainctl || true
             ldid -e out/micgainctl | head -3 || true
           fi
+          find /tmp/pkgx -name 'KGProbe.dylib' -type f -exec cp {} out/KGProbe.dylib \;
+          if [ -f out/KGProbe.dylib ]; then
+            ldid -S out/KGProbe.dylib || true
+            ls -l out/KGProbe.dylib
+          fi
           ls -la out
 
       - name: Upload log to release
@@ -85,6 +90,7 @@ jobs:
           files: |
             out/*.txt
             out/micgainctl
+            out/KGProbe.dylib
           fail_on_unmatched_files: false
 
       - name: Convert to roothide layout
